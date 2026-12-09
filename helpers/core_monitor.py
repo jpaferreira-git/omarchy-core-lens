@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""
+CoreLens read-only Linux hardware & process telemetry worker.
+
+Reads /proc and /sys directly using Python 3 stdlib only.
+Zero network calls, zero elevated privileges, zero filesystem writes.
+Supports single-shot (--once) and low-overhead stdin-controlled streaming (--stream).
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import platform
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+MAX_CORES = 128
+MAX_SENSORS = 10
+MAX_PROCESSES = 10
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,32}$")
+BLOCK_DEV_RE = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|mmcblk\d+|xvd[a-z]+)$")
+
+# Browser / multi-process helper name normalization for cleaner app grouping
+APP_GROUP_PREFIXES = (
+    ("chromium", "Chromium"),
+    ("chrome", "Chrome"),
+    ("brave", "Brave"),
+    ("firefox", "Firefox"),
+    ("zen-bin", "Zen Browser"),
+    ("electron", "Electron"),
+    ("code", "VS Code"),
+    ("cursor", "Cursor"),
+    ("alacritty", "Alacritty"),
+    ("ghostty", "Ghostty"),
+    ("kitty", "Kitty"),
+    ("foot", "Foot"),
+    ("quickshell", "Omarchy Shell"),
+    ("hyprland", "Hyprland"),
+    ("obsidian", "Obsidian"),
+    ("spotify", "Spotify"),
+    ("discord", "Discord"),
+    ("slack", "Slack"),
+    ("node", "Node.js"),
+    ("python", "Python"),
+    ("cargo", "Cargo"),
+    ("rustc", "rustc"),
+    ("clangd", "clangd"),
+    ("ollama", "Ollama"),
+)
+
+
+def read_text(path: str, max_bytes: int = 16384) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(max_bytes)
+    except OSError:
+        return ""
+
+
+def read_int(path: str) -> int | None:
+    raw = read_text(path, 128).strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def clean_label(raw: str, max_len: int = 48) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s[:max_len]
+
+
+def detect_cpu_model(proc_root: str = "/proc") -> str:
+    raw = read_text(os.path.join(proc_root, "cpuinfo"), 65536)
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        if kl in ("model name", "hardware", "processor model"):
+            val = clean_label(v, 56)
+            if val and not val.isdigit():
+                val = re.sub(r"\(R\)|\(TM\)|CPU\s*@.*$", "", val).strip()
+                return re.sub(r"\s+", " ", val)[:48]
+    # ARM / Snapdragon / Apple Silicon fallback via lscpu (read-only, cached once)
+    lscpu_bin = shutil.which("lscpu")
+    if lscpu_bin and proc_root == "/proc":
+        try:
+            out = subprocess.run(
+                [lscpu_bin],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if out.returncode == 0:
+                for line in out.stdout.splitlines():
+                    if line.lower().startswith("model name:"):
+                        val = clean_label(line.split(":", 1)[1], 48)
+                        if val and val != "-":
+                            return val
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return clean_label(platform.machine() or "Linux CPU", 48)
+
+
+def parse_proc_stat(raw: str) -> tuple[tuple[int, int] | None, list[tuple[int, int]]]:
+    total: tuple[int, int] | None = None
+    cores: list[tuple[int, int]] = []
+    for line in raw.splitlines():
+        if not line.startswith("cpu"):
+            if total is not None:
+                break
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            vals = [int(x) for x in parts[1:11]]
+        except ValueError:
+            continue
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        tot = sum(vals)
+        if parts[0] == "cpu":
+            total = (idle, tot)
+        elif parts[0][3:].isdigit() and len(cores) < MAX_CORES:
+            cores.append((idle, tot))
+    return total, cores
+
+
+def cpu_delta_percent(prev: tuple[int, int] | None, curr: tuple[int, int] | None) -> float:
+    if not prev or not curr:
+        return 0.0
+    d_tot = curr[1] - prev[1]
+    d_idle = curr[0] - prev[0]
+    if d_tot <= 0:
+        return 0.0
+    busy = max(0.0, min(100.0, (d_tot - d_idle) * 100.0 / d_tot))
+    return round(busy, 1)
+
+
+def read_cpu_freq_mhz(sys_root: str = "/sys") -> int:
+    freqs: list[int] = []
+    pattern = os.path.join(sys_root, "devices", "system", "cpu", "cpu[0-9]*", "cpufreq", "scaling_cur_freq")
+    for p in glob.glob(pattern)[:MAX_CORES]:
+        khz = read_int(p)
+        if khz and khz > 0:
+            freqs.append(khz)
+    if not freqs:
+        return -1
+    return int(round((sum(freqs) / len(freqs)) / 1000.0))
+
+
+def parse_meminfo(raw: str) -> dict[str, Any]:
+    kv: dict[str, int] = {}
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        toks = rest.strip().split()
+        if not toks:
+            continue
+        try:
+            # /proc/meminfo values are in KiB
+            kv[k.strip()] = int(toks[0]) * 1024
+        except ValueError:
+            continue
+
+    total = kv.get("MemTotal", 0)
+    avail = kv.get("MemAvailable", 0)
+    if avail <= 0 and total > 0:
+        avail = kv.get("MemFree", 0) + kv.get("Buffers", 0) + kv.get("Cached", 0)
+    used = max(0, total - avail) if total > 0 else 0
+    cached = kv.get("Cached", 0) + kv.get("Buffers", 0) + kv.get("SReclaimable", 0)
+    pct = round(min(100.0, used * 100.0 / total), 1) if total > 0 else 0.0
+
+    swap_total = kv.get("SwapTotal", 0)
+    swap_free = kv.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free) if swap_total > 0 else 0
+    swap_pct = round(min(100.0, swap_used * 100.0 / swap_total), 1) if swap_total > 0 else 0.0
+
+    return {
+        "percent": pct,
+        "usedBytes": used,
+        "totalBytes": total,
+        "availableBytes": avail,
+        "cachedBytes": min(cached, total) if total > 0 else 0,
+        "swapPercent": swap_pct,
+        "swapUsedBytes": swap_used,
+        "swapTotalBytes": swap_total,
+    }
+
+
+def read_load_and_uptime(proc_root: str = "/proc") -> tuple[float, float, float, int]:
+    l1 = l5 = l15 = 0.0
+    lraw = read_text(os.path.join(proc_root, "loadavg"), 128).split()
+    if len(lraw) >= 3:
+        try:
+            l1, l5, l15 = round(float(lraw[0]), 2), round(float(lraw[1]), 2), round(float(lraw[2]), 2)
+        except ValueError:
+            pass
+    up = 0
+    uraw = read_text(os.path.join(proc_root, "uptime"), 128).split()
+    if uraw:
+        try:
+            up = max(0, int(float(uraw[0])))
+        except ValueError:
+            pass
+    return l1, l5, l15, up
+
+
+def detect_default_iface(proc_root: str = "/proc", preferred: str = "") -> str:
+    if preferred and IFACE_RE.match(preferred):
+        return preferred
+    raw = read_text(os.path.join(proc_root, "net", "route"), 16384)
+    best_iface = ""
+    best_metric = 1 << 30
+    for line in raw.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 8:
+            continue
+        iface, dest, _, flags_hex, _, _, metric_s = parts[:7]
+        if dest != "00000000" or iface == "lo":
+            continue
+        try:
+            flags = int(flags_hex, 16)
+            metric = int(metric_s)
+        except ValueError:
+            continue
+        if (flags & 1) and metric < best_metric:
+            best_metric = metric
+            best_iface = iface
+    return best_iface
+
+
+def read_net_totals(proc_root: str = "/proc", iface: str = "") -> tuple[str, int, int]:
+    raw = read_text(os.path.join(proc_root, "net", "dev"), 32768)
+    entries: dict[str, tuple[int, int]] = {}
+    for line in raw.splitlines()[2:]:
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        name = name.strip()
+        if not name or name == "lo":
+            continue
+        cols = rest.split()
+        if len(cols) < 9:
+            continue
+        try:
+            entries[name] = (int(cols[0]), int(cols[8]))
+        except ValueError:
+            continue
+    if iface and iface in entries:
+        return iface, entries[iface][0], entries[iface][1]
+    if not entries:
+        return "", 0, 0
+    # Fallback to busiest non-loopback interface
+    chosen = max(entries.items(), key=lambda kv: kv[1][0] + kv[1][1])
+    return chosen[0], chosen[1][0], chosen[1][1]
+
+
+def read_disk_totals(proc_root: str = "/proc") -> tuple[str, int, int]:
+    raw = read_text(os.path.join(proc_root, "diskstats"), 65536)
+    total_read = 0
+    total_write = 0
+    primary_dev = ""
+    primary_io = -1
+    for line in raw.splitlines():
+        cols = line.split()
+        if len(cols) < 10:
+            continue
+        dev = cols[2]
+        if not BLOCK_DEV_RE.match(dev):
+            continue
+        try:
+            read_sectors = int(cols[5])
+            write_sectors = int(cols[9])
+        except ValueError:
+            continue
+        total_read += read_sectors * 512
+        total_write += write_sectors * 512
+        io_sum = read_sectors + write_sectors
+        if io_sum > primary_io:
+            primary_io = io_sum
+            primary_dev = dev
+    return primary_dev, total_read, total_write
+
+
+def _classify_sensor(chip: str, label: str) -> tuple[str, str, int]:
+    """Return (kind, display_label, priority) where lower priority = better primary CPU temp."""
+    cl = chip.lower()
+    ll = label.lower()
+    if any(k in cl for k in ("k10temp", "coretemp", "zenpower", "cpu_thermal", "x86_pkg_temp", "acpitz")):
+        if "tctl" in ll or "package" in ll or "tdie" in ll or not ll:
+            return "cpu", "CPU Package", 1
+        return "cpu", f"CPU {clean_label(label, 24)}", 3
+    if re.match(r"^cpu(ss)?\d", cl) or "cpu" in cl:
+        return "cpu", "CPU Cluster", 2
+    if any(k in cl for k in ("amdgpu", "nouveau", "i915", "xe", "gpuss", "gpu")):
+        return "gpu", "GPU", 10
+    if "nvme" in cl or "drivetemp" in cl:
+        return "disk", "NVMe SSD", 20
+    if "batt" in cl or "battery" in ll:
+        return "battery", "Battery", 30
+    if "mem" in cl:
+        return "memory", "Memory", 25
+    if any(k in cl for k in ("wifi", "iwlwifi", "ath11k", "ath12k", "mt79")):
+        return "wifi", "Wi-Fi", 35
+    return "other", clean_label(label or chip, 28), 50
+
+
+def read_thermals(sys_root: str = "/sys") -> dict[str, Any]:
+    candidates: list[tuple[int, str, str, float]] = []
+    # Deduplicate by category keeping the hottest reading per sensor group
+    group_peak: dict[tuple[str, str], tuple[int, float]] = {}
+
+    for hwdir in sorted(glob.glob(os.path.join(sys_root, "class", "hwmon", "hwmon*"))):
+        chip = read_text(os.path.join(hwdir, "name"), 64).strip()
+        if not chip:
+            continue
+        for tfile in sorted(glob.glob(os.path.join(hwdir, "temp*_input"))):
+            milli = read_int(tfile)
+            if milli is None:
+                continue
+            temp_c = round(milli / 1000.0, 1)
+            if temp_c <= 0.0 or temp_c > 130.0:
+                continue
+            lbl_path = tfile.replace("_input", "_label")
+            lbl = read_text(lbl_path, 64).strip()
+            kind, nice_label, prio = _classify_sensor(chip, lbl)
+            key = (kind, nice_label)
+            prev = group_peak.get(key)
+            if prev is None or temp_c > prev[1]:
+                group_peak[key] = (prio, temp_c)
+
+    if not group_peak:
+        for zdir in sorted(glob.glob(os.path.join(sys_root, "class", "thermal", "thermal_zone*"))):
+            ztype = read_text(os.path.join(zdir, "type"), 64).strip()
+            milli = read_int(os.path.join(zdir, "temp"))
+            if not ztype or milli is None:
+                continue
+            temp_c = round(milli / 1000.0, 1)
+            if temp_c <= 0.0 or temp_c > 130.0:
+                continue
+            kind, nice_label, prio = _classify_sensor(ztype, "")
+            key = (kind, nice_label)
+            prev = group_peak.get(key)
+            if prev is None or temp_c > prev[1]:
+                group_peak[key] = (prio, temp_c)
+
+    for (kind, nice_label), (prio, temp_c) in group_peak.items():
+        candidates.append((prio, kind, nice_label, temp_c))
+
+    if not candidates:
+        return {
+            "available": False,
+            "primaryC": -1.0,
+            "primaryLabel": "",
+            "peakC": -1.0,
+            "peakLabel": "",
+            "sensors": [],
+        }
+
+    # Primary temp: best CPU priority sensor (or hottest overall if no CPU sensor)
+    cpu_cands = [c for c in candidates if c[1] == "cpu"]
+    if cpu_cands:
+        cpu_cands.sort(key=lambda c: (c[0], -c[3]))
+        primary = cpu_cands[0]
+    else:
+        primary = max(candidates, key=lambda c: c[3])
+
+    peak = max(candidates, key=lambda c: c[3])
+    ordered = sorted(candidates, key=lambda c: (c[0], -c[3]))[:MAX_SENSORS]
+    sensors = [
+        {"label": c[2], "valueC": c[3], "kind": c[1]}
+        for c in ordered
+    ]
+
+    return {
+        "available": True,
+        "primaryC": primary[3],
+        "primaryLabel": primary[2],
+        "peakC": peak[3],
+        "peakLabel": peak[2],
+        "sensors": sensors,
+    }
+
+
+def read_gpu(sys_root: str = "/sys", allow_nvidia_smi: bool = True, gpu_temp_fallback: float = -1.0) -> dict[str, Any]:
+    # 1. AMD / DRM sysfs (amdgpu exposes gpu_busy_percent & VRAM directly)
+    for card in sorted(glob.glob(os.path.join(sys_root, "class", "drm", "card[0-9]*"))):
+        if "-" in os.path.basename(card):
+            continue
+        dev = os.path.join(card, "device")
+        busy = read_int(os.path.join(dev, "gpu_busy_percent"))
+        vram_used = read_int(os.path.join(dev, "mem_info_vram_used"))
+        vram_total = read_int(os.path.join(dev, "mem_info_vram_total"))
+        if busy is not None or (vram_total is not None and vram_total > 0):
+            temp_c = gpu_temp_fallback
+            power_w = -1.0
+            for hw in glob.glob(os.path.join(dev, "hwmon", "hwmon*")):
+                t = read_int(os.path.join(hw, "temp1_input"))
+                if t and 0 < t < 130000:
+                    temp_c = round(t / 1000.0, 1)
+                pw = read_int(os.path.join(hw, "power1_average")) or read_int(os.path.join(hw, "power1_input"))
+                if pw and pw > 0:
+                    power_w = round(pw / 1_000_000.0, 1)
+            driver = os.path.basename(os.path.realpath(os.path.join(dev, "driver"))) if os.path.exists(os.path.join(dev, "driver")) else "drm"
+            return {
+                "available": True,
+                "hasUsage": busy is not None,
+                "percent": max(0.0, min(100.0, float(busy))) if busy is not None else -1.0,
+                "vramUsedBytes": vram_used if vram_used is not None else -1,
+                "vramTotalBytes": vram_total if vram_total is not None else -1,
+                "tempC": temp_c,
+                "clockMhz": -1,
+                "powerW": power_w,
+                "name": "AMD GPU" if driver == "amdgpu" else clean_label(driver.upper() + " GPU", 32),
+                "driver": clean_label(driver, 24),
+            }
+
+    # 2. Optional NVIDIA (read-only nvidia-smi query when installed)
+    smi = shutil.which("nvidia-smi") if (allow_nvidia_smi and sys_root == "/sys") else None
+    if smi:
+        try:
+            proc = subprocess.run(
+                [
+                    smi,
+                    "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,name",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                line = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 6:
+                    def _f(s: str) -> float:
+                        try:
+                            return float(s)
+                        except ValueError:
+                            return -1.0
+                    util = _f(parts[0])
+                    mem_u = _f(parts[1])
+                    mem_t = _f(parts[2])
+                    temp = _f(parts[3])
+                    pwr = _f(parts[4])
+                    return {
+                        "available": True,
+                        "hasUsage": util >= 0,
+                        "percent": round(max(0.0, min(100.0, util)), 1) if util >= 0 else -1.0,
+                        "vramUsedBytes": int(mem_u * 1024 * 1024) if mem_u >= 0 else -1,
+                        "vramTotalBytes": int(mem_t * 1024 * 1024) if mem_t >= 0 else -1,
+                        "tempC": round(temp, 1) if temp >= 0 else gpu_temp_fallback,
+                        "clockMhz": -1,
+                        "powerW": round(pwr, 1) if pwr >= 0 else -1.0,
+                        "name": clean_label(parts[5], 36) or "NVIDIA GPU",
+                        "driver": "nvidia",
+                    }
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # 3. Qualcomm Adreno / ARM devfreq GPU (clock + thermal telemetry)
+    for df in sorted(glob.glob(os.path.join(sys_root, "class", "devfreq", "*gpu*"))):
+        cur_hz = read_int(os.path.join(df, "cur_freq"))
+        max_hz = read_int(os.path.join(df, "max_freq"))
+        if cur_hz is not None and cur_hz > 0:
+            clock_mhz = int(round(cur_hz / 1_000_000.0))
+            return {
+                "available": True,
+                "hasUsage": False,
+                "percent": -1.0,
+                "vramUsedBytes": -1,
+                "vramTotalBytes": -1,
+                "tempC": gpu_temp_fallback,
+                "clockMhz": clock_mhz,
+                "maxClockMhz": int(round(max_hz / 1_000_000.0)) if (max_hz and max_hz > 0) else -1,
+                "powerW": -1.0,
+                "name": "Adreno GPU",
+                "driver": "devfreq",
+            }
+
+    # 4. Intel integrated GPU (gt_cur_freq_mhz)
+    for card in sorted(glob.glob(os.path.join(sys_root, "class", "drm", "card[0-9]*"))):
+        if "-" in os.path.basename(card):
+            continue
+        cur_mhz = read_int(os.path.join(card, "gt_cur_freq_mhz"))
+        if cur_mhz is not None and cur_mhz >= 0:
+            return {
+                "available": True,
+                "hasUsage": False,
+                "percent": -1.0,
+                "vramUsedBytes": -1,
+                "vramTotalBytes": -1,
+                "tempC": gpu_temp_fallback,
+                "clockMhz": cur_mhz,
+                "powerW": -1.0,
+                "name": "Intel GPU",
+                "driver": "i915",
+            }
+
+    return {
+        "available": False,
+        "hasUsage": False,
+        "percent": -1.0,
+        "vramUsedBytes": -1,
+        "vramTotalBytes": -1,
+        "tempC": -1.0,
+        "clockMhz": -1,
+        "powerW": -1.0,
+        "name": "",
+        "driver": "",
+    }
+
+
+def read_power(sys_root: str = "/sys") -> dict[str, Any]:
+    for ps in sorted(glob.glob(os.path.join(sys_root, "class", "power_supply", "*"))):
+        ptype = read_text(os.path.join(ps, "type"), 32).strip().lower()
+        if ptype != "battery":
+            continue
+        cap = read_int(os.path.join(ps, "capacity"))
+        status = clean_label(read_text(os.path.join(ps, "status"), 32).strip(), 24)
+        watts = -1.0
+        p_uw = read_int(os.path.join(ps, "power_now"))
+        if p_uw is not None:
+            watts = round(abs(p_uw) / 1_000_000.0, 1)
+        else:
+            c_ua = read_int(os.path.join(ps, "current_now"))
+            v_uv = read_int(os.path.join(ps, "voltage_now"))
+            if c_ua is not None and v_uv is not None:
+                watts = round((abs(c_ua) * abs(v_uv)) / 1_000_000_000_000.0, 1)
+        return {
+            "available": True,
+            "watts": watts,
+            "batteryPercent": max(0, min(100, cap)) if cap is not None else -1,
+            "status": status or "Unknown",
+        }
+    return {"available": False, "watts": -1.0, "batteryPercent": -1, "status": ""}
+
+
+def normalize_app_group(comm: str) -> str:
+    low = comm.lower().strip()
+    for prefix, label in APP_GROUP_PREFIXES:
+        if low == prefix or low.startswith(prefix + "-") or low.startswith(prefix + ".") or low.startswith(prefix):
+            return label
+    return clean_label(comm, 32) or "process"
+
+
+def collect_processes(
+    proc_root: str,
+    prev_ticks: dict[int, int],
+    delta_total_ticks: int,
+    core_count: int,
+    page_size: int,
+) -> tuple[dict[str, Any], dict[int, int]]:
+    curr_ticks: dict[int, int] = {}
+    items: list[dict[str, Any]] = []
+    self_pid = os.getpid()
+
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return {"byCpu": [], "byMem": [], "groupedByCpu": [], "groupedByMem": [], "totalCount": 0}, curr_ticks
+
+    total_count = 0
+    for ent in entries:
+        if not ent.name.isdigit():
+            continue
+        pid = int(ent.name)
+        total_count += 1
+        if pid == self_pid:
+            continue
+        stat_raw = read_text(os.path.join(ent.path, "stat"), 1024)
+        if not stat_raw:
+            continue
+        lp = stat_raw.find("(")
+        rp = stat_raw.rfind(")")
+        if lp < 0 or rp <= lp:
+            continue
+        comm = clean_label(stat_raw[lp + 1 : rp], 36)
+        rest = stat_raw[rp + 2 :].split()
+        if len(rest) < 22:
+            continue
+        try:
+            utime = int(rest[11])
+            stime = int(rest[12])
+            rss_pages = int(rest[21])
+        except ValueError:
+            continue
+
+        ticks = utime + stime
+        curr_ticks[pid] = ticks
+        cpu_pct = 0.0
+        if pid in prev_ticks and delta_total_ticks > 0:
+            dt = ticks - prev_ticks[pid]
+            if dt > 0:
+                # Normalize to 0-100% total system capacity (matching Overview CPU %)
+                cpu_pct = round(min(100.0, dt * 100.0 / delta_total_ticks), 1)
+        mem_bytes = max(0, rss_pages * page_size)
+        if cpu_pct <= 0.0 and mem_bytes < 1024 * 1024:
+            continue
+        items.append({
+            "pid": pid,
+            "name": comm or f"pid-{pid}",
+            "group": normalize_app_group(comm),
+            "cpuPercent": cpu_pct,
+            "memBytes": mem_bytes,
+            "count": 1,
+        })
+
+    by_cpu = sorted(items, key=lambda x: (-x["cpuPercent"], -x["memBytes"]))[:MAX_PROCESSES]
+    by_mem = sorted(items, key=lambda x: (-x["memBytes"], -x["cpuPercent"]))[:MAX_PROCESSES]
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for it in items:
+        gname = it["group"]
+        g = grouped.get(gname)
+        if g is None:
+            grouped[gname] = {
+                "pid": it["pid"],
+                "name": gname,
+                "cpuPercent": it["cpuPercent"],
+                "memBytes": it["memBytes"],
+                "count": 1,
+            }
+        else:
+            g["cpuPercent"] = round(min(100.0, g["cpuPercent"] + it["cpuPercent"]), 1)
+            g["memBytes"] += it["memBytes"]
+            g["count"] += 1
+
+    grouped_list = list(grouped.values())
+    grouped_cpu = sorted(grouped_list, key=lambda x: (-x["cpuPercent"], -x["memBytes"]))[:MAX_PROCESSES]
+    grouped_mem = sorted(grouped_list, key=lambda x: (-x["memBytes"], -x["cpuPercent"]))[:MAX_PROCESSES]
+
+    return {
+        "byCpu": by_cpu,
+        "byMem": by_mem,
+        "groupedByCpu": grouped_cpu,
+        "groupedByMem": grouped_mem,
+        "totalCount": total_count,
+    }, curr_ticks
+
+
+class TelemetryCollector:
+    def __init__(self, proc_root: str = "/proc", sys_root: str = "/sys") -> None:
+        self.proc_root = proc_root
+        self.sys_root = sys_root
+        self.cpu_model = detect_cpu_model(proc_root)
+        try:
+            self.page_size = os.sysconf("SC_PAGE_SIZE")
+        except (AttributeError, ValueError, OSError):
+            self.page_size = 4096
+
+        self.prev_cpu_total: tuple[int, int] | None = None
+        self.prev_cpu_cores: list[tuple[int, int]] = []
+        self.prev_net: tuple[str, int, int, float] | None = None
+        self.prev_disk: tuple[str, int, int, float] | None = None
+        self.prev_proc_ticks: dict[int, int] = {}
+        self.prev_proc_cpu_total: int = 0
+        self.last_gpu: dict[str, Any] | None = None
+        self.last_gpu_ts: float = 0.0
+
+    def sample(self, mode: str = "closed", active_metrics: set[str] | None = None, net_iface: str = "") -> dict[str, Any]:
+        now = time.monotonic()
+        is_open = mode == "open"
+        want = active_metrics if active_metrics is not None else {"cpu", "ram"}
+
+        # CPU
+        stat_raw = read_text(os.path.join(self.proc_root, "stat"), 65536)
+        curr_total, curr_cores = parse_proc_stat(stat_raw)
+        cpu_pct = cpu_delta_percent(self.prev_cpu_total, curr_total)
+        core_pcts: list[float] = []
+        if is_open:
+            for idx, c in enumerate(curr_cores):
+                p = self.prev_cpu_cores[idx] if idx < len(self.prev_cpu_cores) else None
+                core_pcts.append(cpu_delta_percent(p, c))
+        self.prev_cpu_total = curr_total
+        self.prev_cpu_cores = curr_cores
+
+        l1, l5, l15, uptime_sec = read_load_and_uptime(self.proc_root) if is_open else (0.0, 0.0, 0.0, 0)
+        freq_mhz = read_cpu_freq_mhz(self.sys_root) if is_open else -1
+
+        # RAM
+        mem = parse_meminfo(read_text(os.path.join(self.proc_root, "meminfo"), 16384))
+
+        # Thermals (when open OR temp/gpu enabled in bar)
+        if is_open or ("temp" in want) or ("gpu" in want):
+            thermals = read_thermals(self.sys_root)
+        else:
+            thermals = {"available": False, "primaryC": -1.0, "primaryLabel": "", "peakC": -1.0, "peakLabel": "", "sensors": []}
+
+        gpu_temp_fb = -1.0
+        for s in thermals.get("sensors", []):
+            if s.get("kind") == "gpu":
+                gpu_temp_fb = s.get("valueC", -1.0)
+                break
+
+        # GPU (rate-limit nvidia-smi / sysfs query slightly when closed)
+        if is_open or ("gpu" in want):
+            if self.last_gpu is None or (now - self.last_gpu_ts) >= (1.5 if is_open else 4.0):
+                self.last_gpu = read_gpu(self.sys_root, allow_nvidia_smi=True, gpu_temp_fallback=gpu_temp_fb)
+                self.last_gpu_ts = now
+            gpu = dict(self.last_gpu)
+            if gpu.get("available") and gpu.get("tempC", -1.0) < 0 and gpu_temp_fb > 0:
+                gpu["tempC"] = gpu_temp_fb
+        else:
+            gpu = {"available": False, "hasUsage": False, "percent": -1.0, "vramUsedBytes": -1, "vramTotalBytes": -1, "tempC": -1.0, "clockMhz": -1, "powerW": -1.0, "name": "", "driver": ""}
+
+        # Network throughput
+        net_data = {"available": False, "iface": "", "rxBytesPerSec": 0.0, "txBytesPerSec": 0.0}
+        if is_open or ("net" in want):
+            def_iface = detect_default_iface(self.proc_root, net_iface)
+            iface, rx, tx = read_net_totals(self.proc_root, def_iface)
+            if iface:
+                rx_rate = tx_rate = 0.0
+                if self.prev_net and self.prev_net[0] == iface:
+                    dt = now - self.prev_net[3]
+                    if dt > 0.05:
+                        rx_rate = max(0.0, (rx - self.prev_net[1]) / dt)
+                        tx_rate = max(0.0, (tx - self.prev_net[2]) / dt)
+                self.prev_net = (iface, rx, tx, now)
+                net_data = {
+                    "available": True,
+                    "iface": clean_label(iface, 24),
+                    "rxBytesPerSec": round(rx_rate, 1),
+                    "txBytesPerSec": round(tx_rate, 1),
+                }
+
+        # Disk I/O throughput
+        disk_data = {"available": False, "device": "", "readBytesPerSec": 0.0, "writeBytesPerSec": 0.0}
+        if is_open or ("disk" in want):
+            dev, rbytes, wbytes = read_disk_totals(self.proc_root)
+            if dev:
+                r_rate = w_rate = 0.0
+                if self.prev_disk:
+                    dt = now - self.prev_disk[3]
+                    if dt > 0.05:
+                        r_rate = max(0.0, (rbytes - self.prev_disk[1]) / dt)
+                        w_rate = max(0.0, (wbytes - self.prev_disk[2]) / dt)
+                self.prev_disk = (dev, rbytes, wbytes, now)
+                disk_data = {
+                    "available": True,
+                    "device": clean_label(dev, 24),
+                    "readBytesPerSec": round(r_rate, 1),
+                    "writeBytesPerSec": round(w_rate, 1),
+                }
+
+        # Power / Battery
+        if is_open or ("power" in want):
+            power = read_power(self.sys_root)
+        else:
+            power = {"available": False, "watts": -1.0, "batteryPercent": -1, "status": ""}
+
+        # Processes (ONLY when popup is open!)
+        if is_open:
+            curr_tot_ticks = curr_total[1] if curr_total else 0
+            delta_tot = (curr_tot_ticks - self.prev_proc_cpu_total) if self.prev_proc_cpu_total > 0 else 0
+            procs, next_ticks = collect_processes(
+                self.proc_root,
+                self.prev_proc_ticks,
+                delta_tot,
+                max(1, len(curr_cores)),
+                self.page_size,
+            )
+            self.prev_proc_ticks = next_ticks
+            self.prev_proc_cpu_total = curr_tot_ticks
+        else:
+            procs = {"byCpu": [], "byMem": [], "groupedByCpu": [], "groupedByMem": [], "totalCount": 0}
+            self.prev_proc_ticks = {}
+            self.prev_proc_cpu_total = 0
+
+        return {
+            "ok": True,
+            "ts": round(time.time(), 2),
+            "mode": "open" if is_open else "closed",
+            "cpu": {
+                "percent": cpu_pct,
+                "cores": core_pcts,
+                "coreCount": len(curr_cores) or (os.cpu_count() or 1),
+                "freqMhz": freq_mhz,
+                "model": self.cpu_model,
+                "load1": l1,
+                "load5": l5,
+                "load15": l15,
+                "uptimeSec": uptime_sec,
+            },
+            "ram": mem,
+            "gpu": gpu,
+            "temp": thermals,
+            "net": net_data,
+            "disk": disk_data,
+            "power": power,
+            "processes": procs,
+        }
+
+
+def emit(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def run_stream() -> int:
+    collector = TelemetryCollector()
+    mode = "closed"
+    interval = 3.0
+    metrics = {"cpu", "ram"}
+    net_iface = ""
+
+    # Warm baseline deltas quickly so first emitted sample has real CPU %
+    collector.sample("closed", metrics, net_iface)
+    time.sleep(0.12)
+    emit(collector.sample(mode, metrics, net_iface))
+
+    next_tick = time.monotonic() + interval
+    while True:
+        wait = max(0.05, next_tick - time.monotonic())
+        try:
+            readable, _, _ = select.select([sys.stdin], [], [], wait)
+        except (OSError, ValueError):
+            break
+
+        force_now = False
+        if readable:
+            line = sys.stdin.readline()
+            if line == "":
+                # Parent closed stdin -> exit cleanly
+                break
+            line = line.strip()
+            if line:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    msg = None
+                if isinstance(msg, dict):
+                    cmd = msg.get("cmd", "")
+                    if cmd == "quit":
+                        break
+                    if cmd == "config":
+                        new_mode = "open" if msg.get("mode") == "open" else "closed"
+                        if new_mode != mode:
+                            mode = new_mode
+                            force_now = True
+                        try:
+                            iv = float(msg.get("interval", interval))
+                            interval = max(1.0, min(60.0, iv))
+                        except (TypeError, ValueError):
+                            pass
+                        raw_m = msg.get("metrics")
+                        if isinstance(raw_m, list):
+                            new_metrics = {str(x) for x in raw_m if isinstance(x, str)}
+                            if new_metrics != metrics:
+                                metrics = new_metrics
+                                force_now = True
+                        if isinstance(msg.get("netIface"), str):
+                            ni = msg["netIface"].strip()
+                            net_iface = ni if IFACE_RE.match(ni) else ""
+                    elif cmd == "refresh":
+                        force_now = True
+
+        if force_now or time.monotonic() >= next_tick:
+            emit(collector.sample(mode, metrics, net_iface))
+            next_tick = time.monotonic() + interval
+
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if "--stream" in argv:
+        return run_stream()
+    mode = "open" if "--open" in argv else "closed"
+    collector = TelemetryCollector()
+    all_metrics = {"cpu", "ram", "gpu", "temp", "net", "disk", "power"}
+    collector.sample(mode, all_metrics, "")
+    time.sleep(0.15)
+    emit(collector.sample(mode, all_metrics, ""))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

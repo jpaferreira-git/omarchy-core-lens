@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.yanntalhouarne.core-lens",
+  "name": "CoreLens",
+  "version": "1.0.0",
+  "author": "Yann Talhouarne",
+  "license": "MIT",
+  "description": "Customizable bar system monitor: radial rings, sparklines, hairline meters, sensors & processes",
+  "homepage": "https://github.com/yanntalhouarne/omarchy-core-lens",
+  "repository": "https://github.com/yanntalhouarne/omarchy-core-lens",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "CoreLens",
+    "description": "Customizable CPU, memory, GPU, temperature, network, disk, and power meters in the bar with a live telemetry and process dashboard",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "settings": {
+    "defaults": {
+      "barStyle": "rings",
+      "barMetrics": "cpu,ram",
+      "ramDisplay": "percent",
+      "quietMode": false,
+      "warnPercent": 75,
+      "critPercent": 90,
+      "closedRefreshSec": 3,
+      "openRefreshSec": 2,
+      "networkInterface": ""
+    },
+    "schema": [
+      {
+        "key": "barStyle",
+        "type": "enum",
+        "label": "Bar visual style",
+        "description": "How enabled metrics are drawn on the top bar.",
+        "defaultValue": "rings",
+        "options": [
+          { "value": "rings", "label": "Rings (mini radial arcs + value)" },
+          { "value": "hairline", "label": "Hairline (icon + value + individual load bar)" },
+          { "value": "spark", "label": "Spark (live 30s sparkline + value)" },
+          { "value": "gauges", "label": "Gauges (ultra-compact vertical meters)" },
+          { "value": "compact", "label": "Compact (tight icon + value)" }
+        ]
+      },
+      {
+        "key": "barMetrics",
+        "type": "string",
+        "label": "Bar metrics (comma-separated)",
+        "description": "Ordered metrics to display on the bar: cpu, ram, gpu, temp, net, disk, power.",
+        "defaultValue": "cpu,ram"
+      },
+      {
+        "key": "ramDisplay",
+        "type": "enum",
+        "label": "Memory bar format",
+        "description": "Show memory in the bar as a percentage or used GiB.",
+        "defaultValue": "percent",
+        "options": [
+          { "value": "percent", "label": "Percentage (e.g. 46%)" },
+          { "value": "gib", "label": "Used gigabytes (e.g. 7.4G)" }
+        ]
+      },
+      {
+        "key": "quietMode",
+        "type": "boolean",
+        "label": "Quiet idle mode",
+        "description": "Subtly dim bar readouts while load is normal and highlight automatically above warning thresholds.",
+        "defaultValue": false
+      },
+      {
+        "key": "warnPercent",
+        "type": "integer",
+        "label": "Warning threshold (%)",
+        "description": "Tint meters with the theme warning color at or above this utilization percent.",
+        "defaultValue": 75,
+        "min": 50,
+        "max": 95
+      },
+      {
+        "key": "critPercent",
+        "type": "integer",
+        "label": "Critical threshold (%)",
+        "description": "Tint meters with the theme urgent color at or above this utilization percent.",
+        "defaultValue": 90,
+        "min": 60,
+        "max": 100
+      },
+      {
+        "key": "closedRefreshSec",
+        "type": "integer",
+        "label": "Closed refresh interval (seconds)",
+        "description": "Sampling cadence while the popup dashboard is closed.",
+        "defaultValue": 3,
+        "min": 1,
+        "max": 30
+      },
+      {
+        "key": "openRefreshSec",
+        "type": "integer",
+        "label": "Open refresh interval (seconds)",
+        "description": "Sampling cadence while the popup dashboard is open.",
+        "defaultValue": 2,
+        "min": 1,
+        "max": 10
+      },
+      {
+        "key": "networkInterface",
+        "type": "string",
+        "label": "Network interface",
+        "description": "Optional network interface name (e.g. wlan0, eth0). Leave empty to follow the default route.",
+        "defaultValue": ""
+      }
+    ]
+  }
+}
