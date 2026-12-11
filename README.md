@@ -14,15 +14,15 @@ A customizable, low-overhead system monitor for `omarchy-shell`. Pick any combin
   - **Compact** — tight Nerd Font icons and clean figures (no padded letter labels)
 - **Multi-source bar picker & live reorder:** Enable any combination of **CPU**, **RAM** (`%` or `GiB`), **GPU**, **Temperature**, **Network**, **Disk I/O**, and **Power** directly in the **Bar** tab (or right-click the bar widget) and reorder them with `‹` / `›`. Changes persist straight into `~/.config/omarchy/shell.json`.
 - **Overview dashboard:** Hero radial gauges, an interactive 2-minute multi-series history chart with hover scrub, a live per-core activity grid, network & disk throughput, swap/power status, and `hwmon` thermal sensors.
-- **Processes tab (read-only & safe):** Top CPU and RAM consumers with one-click **Group by app** rollup (`×N`), stdin-safe **Copy PID**, and a one-click **Open `btop`** shortcut (`B` or middle-click).
-- **Low overhead & universal hardware support:** A single read-only Python 3 stdlib worker reads `/proc` and `/sys` directly (Intel, AMD, ARM/Snapdragon, and optional `nvidia-smi`), slows down when closed, skips process scanning while hidden, and exits automatically with the shell.
+- **Processes tab (guarded app control):** Top CPU and RAM consumers with one-click **Group by app** rollup (`×N`), stdin-safe **Copy PID**, guarded **End app / End process** (`SIGTERM` or optional `SIGKILL`) behind a pinned confirmation banner (protected OS, compositor, shell, audio, keyring, and session processes are locked), and a one-click **Open `btop`** shortcut (`B` or middle-click).
+- **Low overhead & universal hardware support:** A single Python 3 stdlib worker reads `/proc` and `/sys` directly (Intel, AMD, ARM/Snapdragon, and optional `nvidia-smi`), slows down when closed, skips process scanning while hidden, and exits automatically with the shell.
 - **Localized & private:** Ships in **7 languages** (`en`, `da`, `de`, `es`, `fr`, `ja`, `pt-BR`), adapts live to dark/light Omarchy themes, vertical/transparent bars, and `omarchy toggle animations`. Zero network requests, runs strictly as your user with no elevated privileges.
 
 ## Dependencies
 
 All required dependencies ship with a standard Omarchy installation:
 
-- `python3` — read-only `/proc` and `/sys` telemetry worker (stdlib only)
+- `python3` — `/proc` and `/sys` telemetry and guarded user-process worker (stdlib only)
 - `wl-clipboard` (`wl-copy`) *(optional)* — copies PIDs over stdin from the Processes tab
 - `btop` *(optional)* — launched on middle-click or `B`
 

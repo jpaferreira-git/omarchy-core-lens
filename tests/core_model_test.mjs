@@ -61,12 +61,32 @@ test("parseTelemetryLine normalizes valid snapshots and rejects malformed input"
     net: { available: true, iface: "wlan0", rxBytesPerSec: 1024000, txBytesPerSec: 2048 },
     disk: { available: true, device: "nvme0n1", readBytesPerSec: 4096, writeBytesPerSec: 8192 },
     power: { available: true, watts: 9.2, batteryPercent: 80, status: "Discharging" },
-    processes: { byCpu: [{ pid: 42, name: "<evil>", cpuPercent: 18, memBytes: 1e8, count: 1 }], totalCount: 99 }
+    processes: {
+      byCpu: [
+        { pid: 42, startTime: 9001, name: "<evil>", cpuPercent: 18, memBytes: 1e8, count: 1, killable: true, targets: [{ pid: 42, startTime: 9001 }] },
+        { pid: 1, startTime: 1, name: "systemd", cpuPercent: 1, memBytes: 1e7, count: 1, killable: true, targets: [{ pid: 1, startTime: 1 }] }
+      ],
+      totalCount: 99
+    }
   }))
   assert.ok(snap)
   assert.equal(snap.cpu.percent, 100)
   assert.deepEqual([...snap.cpu.cores], [12, 0, 100])
   assert.equal(snap.processes.byCpu[0].pid, 42)
+  assert.equal(snap.processes.byCpu[0].killable, true)
+  assert.equal(snap.processes.byCpu[0].targets.length, 1)
+  // PID 1 target must always be stripped by sanitizeKillTargets / normTargets
+  assert.equal(snap.processes.byCpu[1].killable, false)
+  assert.equal(snap.processes.byCpu[1].targets.length, 0)
+
+  // Terminate result lines must not be parsed as telemetry snapshots
+  const termLine = JSON.stringify({ ok: true, type: "terminateResult", name: "Slack", force: false, signaled: 4, alreadyExited: 0, blocked: 0, mismatch: 0 })
+  assert.equal(M.parseTelemetryLine(termLine), null)
+  const tr = M.parseTerminateResult(termLine)
+  assert.ok(tr)
+  assert.equal(tr.name, "Slack")
+  assert.equal(tr.signaled, 4)
+  assert.equal(tr.force, false)
 })
 
 test("describeBarMetric and buildBarTooltip format values and neutralize markup sinks", () => {

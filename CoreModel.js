@@ -18,6 +18,10 @@ var METRIC_GLYPHS = {
   power: "󱐋"
 }
 
+function isList(v) {
+  return Boolean(v && typeof v === "object" && typeof v.length === "number" && !Array.isArray(v) ? true : Array.isArray(v))
+}
+
 function clamp(v, lo, hi) {
   var n = Number(v)
   if (!isFinite(n)) return lo
@@ -227,7 +231,7 @@ function parseTelemetryLine(raw) {
   } catch (e) {
     return null
   }
-  if (!data || typeof data !== "object" || data.ok !== true) return null
+  if (!data || typeof data !== "object" || data.ok !== true || data.type === "terminateResult") return null
 
   var cpuRaw = data.cpu || {}
   var cores = []
@@ -253,18 +257,42 @@ function parseTelemetryLine(raw) {
     }
   }
 
+  function normTargets(arr) {
+    var out = []
+    if (!isList(arr)) return out
+    var seen = {}
+    for (var ti = 0; ti < Math.min(arr.length, 64); ti++) {
+      var t = arr[ti]
+      if (!t || typeof t !== "object") continue
+      var pid = Math.floor(Number(t.pid) || 0)
+      var st = Math.floor(Number(t.startTime))
+      if (pid <= 1 || !isFinite(st) || st < 0 || seen[pid]) continue
+      seen[pid] = true
+      out.push({ pid: pid, startTime: st })
+    }
+    return out
+  }
+
   function normProcs(arr) {
     var res = []
-    if (!Array.isArray(arr)) return res
+    if (!isList(arr)) return res
     for (var pi = 0; pi < Math.min(arr.length, 12); pi++) {
       var p = arr[pi]
       if (!p) continue
+      var pid = Math.max(0, Math.floor(Number(p.pid) || 0))
+      var startTime = Math.max(0, Math.floor(Number(p.startTime) || 0))
+      var targets = normTargets(p.targets)
+      var killable = Boolean(p.killable) && targets.length > 0
       res.push({
-        pid: Math.max(0, Math.floor(Number(p.pid) || 0)),
+        pid: pid,
+        startTime: startTime,
         name: truncateText(p.name || "process", 36),
         cpuPercent: clamp(p.cpuPercent, 0, 100),
         memBytes: Math.max(0, Number(p.memBytes) || 0),
-        count: Math.max(1, Math.floor(Number(p.count) || 1))
+        count: Math.max(1, Math.floor(Number(p.count) || 1)),
+        killable: killable,
+        protectedReason: killable ? "" : truncateText(p.protectedReason || "protected", 24),
+        targets: killable ? targets : []
       })
     }
     return res
@@ -347,6 +375,45 @@ function parseTelemetryLine(raw) {
       totalCount: Math.max(0, Math.floor(Number(procRaw.totalCount) || 0))
     }
   }
+}
+
+function parseTerminateResult(raw) {
+  if (!raw || typeof raw !== "string") return null
+  var s = raw.trim()
+  if (!s || s.length > 32768) return null
+  var data = null
+  try {
+    data = JSON.parse(s)
+  } catch (e) {
+    return null
+  }
+  if (!data || typeof data !== "object" || data.type !== "terminateResult") return null
+  return {
+    ok: Boolean(data.ok),
+    type: "terminateResult",
+    name: truncateText(data.name || "process", 48),
+    force: Boolean(data.force),
+    signaled: Math.max(0, Math.floor(Number(data.signaled) || 0)),
+    alreadyExited: Math.max(0, Math.floor(Number(data.alreadyExited) || 0)),
+    blocked: Math.max(0, Math.floor(Number(data.blocked) || 0)),
+    mismatch: Math.max(0, Math.floor(Number(data.mismatch) || 0))
+  }
+}
+
+function sanitizeKillTargets(list) {
+  var out = []
+  if (!isList(list)) return out
+  var seen = {}
+  for (var i = 0; i < Math.min(list.length, 64); i++) {
+    var t = list[i]
+    if (!t || typeof t !== "object") continue
+    var pid = Math.floor(Number(t.pid) || 0)
+    var st = Math.floor(Number(t.startTime))
+    if (pid <= 1 || !isFinite(st) || st < 0 || seen[pid]) continue
+    seen[pid] = true
+    out.push({ pid: pid, startTime: st })
+  }
+  return out
 }
 
 function emptyHistory() {
@@ -666,36 +733,36 @@ function buildDemoState() {
     },
     processes: {
       byCpu: [
-        { pid: 4102, name: "quickshell",  cpuPercent: 7.8, memBytes: 342000000, count: 1 },
-        { pid: 5218, name: "chromium",    cpuPercent: 6.4, memBytes: 910000000, count: 1 },
-        { pid: 6041, name: "rustc",       cpuPercent: 5.9, memBytes: 645000000, count: 1 },
-        { pid: 2980, name: "node",        cpuPercent: 3.1, memBytes: 428000000, count: 1 },
-        { pid: 1812, name: "Hyprland",    cpuPercent: 2.2, memBytes: 218000000, count: 1 },
-        { pid: 7310, name: "foot",        cpuPercent: 1.4, memBytes: 86000000,  count: 1 }
+        { pid: 4102, startTime: 1001, name: "quickshell",  cpuPercent: 7.8, memBytes: 342000000, count: 1, killable: false, protectedReason: "shell", targets: [] },
+        { pid: 5218, startTime: 2001, name: "chromium",    cpuPercent: 6.4, memBytes: 910000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 5218, startTime: 2001 }] },
+        { pid: 6041, startTime: 3001, name: "rustc",       cpuPercent: 5.9, memBytes: 645000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 6041, startTime: 3001 }] },
+        { pid: 2980, startTime: 4001, name: "node",        cpuPercent: 3.1, memBytes: 428000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 2980, startTime: 4001 }] },
+        { pid: 1812, startTime: 5001, name: "Hyprland",    cpuPercent: 2.2, memBytes: 218000000, count: 1, killable: false, protectedReason: "critical", targets: [] },
+        { pid: 7310, startTime: 6001, name: "foot",        cpuPercent: 1.4, memBytes: 86000000,  count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 7310, startTime: 6001 }] }
       ],
       byMem: [
-        { pid: 5218, name: "chromium",    cpuPercent: 6.4, memBytes: 910000000, count: 1 },
-        { pid: 6041, name: "rustc",       cpuPercent: 5.9, memBytes: 645000000, count: 1 },
-        { pid: 2980, name: "node",        cpuPercent: 3.1, memBytes: 428000000, count: 1 },
-        { pid: 4102, name: "quickshell",  cpuPercent: 7.8, memBytes: 342000000, count: 1 },
-        { pid: 1812, name: "Hyprland",    cpuPercent: 2.2, memBytes: 218000000, count: 1 },
-        { pid: 7310, name: "foot",        cpuPercent: 1.4, memBytes: 86000000,  count: 1 }
+        { pid: 5218, startTime: 2001, name: "chromium",    cpuPercent: 6.4, memBytes: 910000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 5218, startTime: 2001 }] },
+        { pid: 6041, startTime: 3001, name: "rustc",       cpuPercent: 5.9, memBytes: 645000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 6041, startTime: 3001 }] },
+        { pid: 2980, startTime: 4001, name: "node",        cpuPercent: 3.1, memBytes: 428000000, count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 2980, startTime: 4001 }] },
+        { pid: 4102, startTime: 1001, name: "quickshell",  cpuPercent: 7.8, memBytes: 342000000, count: 1, killable: false, protectedReason: "shell", targets: [] },
+        { pid: 1812, startTime: 5001, name: "Hyprland",    cpuPercent: 2.2, memBytes: 218000000, count: 1, killable: false, protectedReason: "critical", targets: [] },
+        { pid: 7310, startTime: 6001, name: "foot",        cpuPercent: 1.4, memBytes: 86000000,  count: 1, killable: true,  protectedReason: "",      targets: [{ pid: 7310, startTime: 6001 }] }
       ],
       groupedByCpu: [
-        { pid: 5218, name: "Chromium",      cpuPercent: 11.6, memBytes: 2480000000, count: 8 },
-        { pid: 6041, name: "rustc",         cpuPercent: 7.4,  memBytes: 980000000,  count: 2 },
-        { pid: 4102, name: "Omarchy Shell", cpuPercent: 5.2,  memBytes: 342000000,  count: 1 },
-        { pid: 2980, name: "Node.js",       cpuPercent: 3.6,  memBytes: 760000000,  count: 4 },
-        { pid: 1812, name: "Hyprland",      cpuPercent: 2.2,  memBytes: 218000000,  count: 1 },
-        { pid: 7310, name: "Foot",          cpuPercent: 1.4,  memBytes: 142000000,  count: 3 }
+        { pid: 5218, startTime: 2001, name: "Chromium",      cpuPercent: 11.6, memBytes: 2480000000, count: 8, killable: true,  protectedReason: "",         targets: [{ pid: 5218, startTime: 2001 }] },
+        { pid: 6041, startTime: 3001, name: "rustc",         cpuPercent: 7.4,  memBytes: 980000000,  count: 2, killable: true,  protectedReason: "",         targets: [{ pid: 6041, startTime: 3001 }] },
+        { pid: 4102, startTime: 1001, name: "Omarchy Shell", cpuPercent: 5.2,  memBytes: 342000000,  count: 1, killable: false, protectedReason: "shell",    targets: [] },
+        { pid: 2980, startTime: 4001, name: "Node.js",       cpuPercent: 3.6,  memBytes: 760000000,  count: 4, killable: true,  protectedReason: "",         targets: [{ pid: 2980, startTime: 4001 }] },
+        { pid: 1812, startTime: 5001, name: "Hyprland",      cpuPercent: 2.2,  memBytes: 218000000,  count: 1, killable: false, protectedReason: "critical", targets: [] },
+        { pid: 7310, startTime: 6001, name: "Foot",          cpuPercent: 1.4,  memBytes: 142000000,  count: 3, killable: true,  protectedReason: "",         targets: [{ pid: 7310, startTime: 6001 }] }
       ],
       groupedByMem: [
-        { pid: 5218, name: "Chromium",      cpuPercent: 11.6, memBytes: 2480000000, count: 8 },
-        { pid: 6041, name: "rustc",         cpuPercent: 7.4,  memBytes: 980000000,  count: 2 },
-        { pid: 2980, name: "Node.js",       cpuPercent: 3.6,  memBytes: 760000000,  count: 4 },
-        { pid: 4102, name: "Omarchy Shell", cpuPercent: 5.2,  memBytes: 342000000,  count: 1 },
-        { pid: 1812, name: "Hyprland",      cpuPercent: 2.2,  memBytes: 218000000,  count: 1 },
-        { pid: 7310, name: "Foot",          cpuPercent: 1.4,  memBytes: 142000000,  count: 3 }
+        { pid: 5218, startTime: 2001, name: "Chromium",      cpuPercent: 11.6, memBytes: 2480000000, count: 8, killable: true,  protectedReason: "",         targets: [{ pid: 5218, startTime: 2001 }] },
+        { pid: 6041, startTime: 3001, name: "rustc",         cpuPercent: 7.4,  memBytes: 980000000,  count: 2, killable: true,  protectedReason: "",         targets: [{ pid: 6041, startTime: 3001 }] },
+        { pid: 2980, startTime: 4001, name: "Node.js",       cpuPercent: 3.6,  memBytes: 760000000,  count: 4, killable: true,  protectedReason: "",         targets: [{ pid: 2980, startTime: 4001 }] },
+        { pid: 4102, startTime: 1001, name: "Omarchy Shell", cpuPercent: 5.2,  memBytes: 342000000,  count: 1, killable: false, protectedReason: "shell",    targets: [] },
+        { pid: 1812, startTime: 5001, name: "Hyprland",      cpuPercent: 2.2,  memBytes: 218000000,  count: 1, killable: false, protectedReason: "critical", targets: [] },
+        { pid: 7310, startTime: 6001, name: "Foot",          cpuPercent: 1.4,  memBytes: 142000000,  count: 3, killable: true,  protectedReason: "",         targets: [{ pid: 7310, startTime: 6001 }] }
       ],
       totalCount: 236
     }

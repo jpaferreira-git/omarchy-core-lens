@@ -153,6 +153,179 @@ class CoreMonitorTest(unittest.TestCase):
         first = json.loads(stream.stdout.strip().splitlines()[0])
         self.assertTrue(first["ok"])
 
+    def test_process_protection_guards_and_pid_reuse(self) -> None:
+        my_uid = os.getuid()
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+
+            def add_proc(
+                pid: int,
+                ppid: int,
+                comm: str,
+                uid: int,
+                start_time: int,
+                cmdline: bytes = b"app\x00",
+                cgroup: str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-test.scope\n",
+            ) -> None:
+                d = proc / str(pid)
+                d.mkdir(parents=True, exist_ok=True)
+                # stat format after ') ': state(0) ppid(1) ... utime(11) stime(12) ... starttime(19) ... rss(21)
+                rest = ["0"] * 22
+                rest[0] = "S"
+                rest[1] = str(ppid)
+                rest[11] = "10"
+                rest[12] = "5"
+                rest[19] = str(start_time)
+                rest[21] = "20000"
+                (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+                (d / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+                (d / "cmdline").write_bytes(cmdline)
+                (d / "cgroup").write_text(cgroup)
+
+            # Critical / protected processes
+            add_proc(1, 0, "systemd", 0, 1, b"/sbin/init\x00", "0::/init.scope\n")
+            add_proc(2, 0, "kthreadd", 0, 2, b"", "0::/\n")
+            add_proc(50, 2, "kworker/0:1", 0, 50, b"", "0::/\n")
+            add_proc(500, 1, "NetworkManager", 0, 500, b"/usr/bin/NetworkManager\x00")
+            add_proc(1100, 1, "Hyprland", my_uid, 1100, b"/usr/bin/Hyprland\x00")
+            add_proc(1200, 1100, "quickshell", my_uid, 1200, b"/usr/bin/quickshell\x00")
+            add_proc(1250, 1200, "python3", my_uid, 1250, b"python3\x00helper.py\x00")
+            add_proc(1300, 1, "pipewire", my_uid, 1300, b"/usr/bin/pipewire\x00")
+            add_proc(1310, 1, "gnome-keyring-d", my_uid, 1310, b"/usr/bin/gnome-keyring-daemon\x00")
+            add_proc(1320, 1, "xdg-desktop-por", my_uid, 1320, b"/usr/lib/xdg-desktop-portal-gtk\x00")
+            add_proc(1330, 1, "omarchy-crash-w", my_uid, 1330, b"/usr/bin/omarchy-crash-watch\x00")
+            add_proc(1340, 1, "custom-helper", my_uid, 1340, b"/usr/bin/custom-helper\x00", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/omarchy-speaker-tuning.service\n")
+
+            # Normal killable user apps (Slack, Chrome, user Python script, omaoutlook in wm cgroup)
+            add_proc(3001, 1, "slack", my_uid, 30010, b"/usr/lib/slack/slack\x00")
+            add_proc(3002, 3001, "slack", my_uid, 30020, b"/usr/lib/slack/slack\x00--type=renderer\x00")
+            add_proc(4001, 1, "chrome", my_uid, 40010, b"/opt/google/chrome/chrome\x00")
+            add_proc(5001, 1, "omaoutlook", my_uid, 50010, b"/usr/bin/omaoutlook\x00", "0::/user.slice/user-1000.slice/user@1000.service/session.slice/wayland-wm@hyprland.desktop.service\n")
+            add_proc(6001, 1, "python3", my_uid, 60010, b"python3\x00my_script.py\x00")
+
+            procs, _ = CM.collect_processes(str(proc), {}, 100, 4, 4096)
+            by_pid = {p["pid"]: p for p in procs["byMem"]}
+            grouped = {g["name"]: g for g in procs["groupedByMem"]}
+
+            # Verify protected vs killable tagging via classify_process_protection directly
+            ppid_map, name_map = CM.scan_live_tree(str(proc))
+            ptree = CM.compute_protected_tree(ppid_map, name_map, self_pid=1250)
+            for protected_pid in (1, 2, 50, 500, 1100, 1200, 1250, 1300, 1310, 1320, 1330, 1340):
+                meta = CM.read_proc_meta(str(proc), protected_pid)
+                assert meta is not None
+                is_prot, _ = CM.classify_process_protection(protected_pid, meta, my_uid, ptree)
+                self.assertTrue(is_prot, f"PID {protected_pid} ({meta['comm']}) must be protected")
+
+            for app_pid in (3001, 3002, 4001, 5001, 6001):
+                meta = CM.read_proc_meta(str(proc), app_pid)
+                assert meta is not None
+                is_prot, reason = CM.classify_process_protection(app_pid, meta, my_uid, ptree)
+                self.assertFalse(is_prot, f"PID {app_pid} ({meta['comm']}) should be killable (got {reason})")
+
+            # Grouped Slack must hold both PIDs sorted parent-first
+            self.assertIn("Slack", grouped)
+            self.assertTrue(grouped["Slack"]["killable"])
+            self.assertEqual([t["pid"] for t in grouped["Slack"]["targets"]], [3001, 3002])
+
+            # terminate_targets must block protected PIDs and never call signal_fn
+            signaled_calls: list[tuple[int, int]] = []
+            res_blocked = CM.terminate_targets(
+                [
+                    {"pid": 1, "startTime": 1},
+                    {"pid": 500, "startTime": 500},
+                    {"pid": 1100, "startTime": 1100},
+                    {"pid": 1200, "startTime": 1200},
+                    {"pid": 1250, "startTime": 1250},
+                    {"pid": 1300, "startTime": 1300},
+                    {"pid": 1310, "startTime": 1310},
+                ],
+                name="System",
+                force=False,
+                proc_root=str(proc),
+                my_uid=my_uid,
+                self_pid=1250,
+                signal_fn=lambda p, s: signaled_calls.append((p, s)),
+            )
+            self.assertEqual(res_blocked["signaled"], 0)
+            self.assertEqual(res_blocked["blocked"], 7)
+            self.assertEqual(signaled_calls, [])
+
+            # PID reuse guard: mismatched startTime must not signal
+            res_mismatch = CM.terminate_targets(
+                [{"pid": 3001, "startTime": 99999}],
+                name="Slack",
+                proc_root=str(proc),
+                my_uid=my_uid,
+                self_pid=1250,
+                signal_fn=lambda p, s: signaled_calls.append((p, s)),
+            )
+            self.assertEqual(res_mismatch["signaled"], 0)
+            self.assertEqual(res_mismatch["mismatch"], 1)
+            self.assertEqual(signaled_calls, [])
+
+            # Valid Slack group termination sends SIGTERM to both PIDs in ascending order
+            res_ok = CM.terminate_targets(
+                [{"pid": 3002, "startTime": 30020}, {"pid": 3001, "startTime": 30010}],
+                name="Slack",
+                force=False,
+                proc_root=str(proc),
+                my_uid=my_uid,
+                self_pid=1250,
+                signal_fn=lambda p, s: signaled_calls.append((p, s)),
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["signaled"], 2)
+            self.assertEqual(signaled_calls, [(3001, 15), (3002, 15)])
+
+            # Force flag sends SIGKILL
+            signaled_calls.clear()
+            res_force = CM.terminate_targets(
+                [{"pid": 4001, "startTime": 40010}],
+                name="Chrome",
+                force=True,
+                proc_root=str(proc),
+                my_uid=my_uid,
+                self_pid=1250,
+                signal_fn=lambda p, s: signaled_calls.append((p, s)),
+            )
+            self.assertTrue(res_force["ok"])
+            self.assertEqual(signaled_calls, [(4001, 9)])
+
+    def test_live_stream_terminates_dummy_user_process_and_blocks_pid1(self) -> None:
+        dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            meta = CM.read_proc_meta("/proc", dummy.pid)
+            assert meta is not None
+            cmds = "\n".join([
+                json.dumps({"cmd": "terminate", "name": "init", "targets": [{"pid": 1, "startTime": 1}], "force": False}),
+                json.dumps({"cmd": "terminate", "name": "dummy", "targets": [{"pid": dummy.pid, "startTime": meta["start_time"]}], "force": False}),
+                json.dumps({"cmd": "quit"}),
+            ]) + "\n"
+            stream = subprocess.run(
+                [sys.executable, str(HELPER_PATH), "--stream"],
+                input=cmds,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            term_events = [
+                json.loads(line)
+                for line in stream.stdout.strip().splitlines()
+                if json.loads(line).get("type") == "terminateResult"
+            ]
+            self.assertEqual(len(term_events), 2)
+            self.assertEqual(term_events[0]["signaled"], 0)
+            self.assertEqual(term_events[0]["blocked"], 1)
+            self.assertEqual(term_events[1]["signaled"], 1)
+            self.assertTrue(term_events[1]["ok"])
+            rc = dummy.wait(timeout=5)
+            self.assertNotEqual(rc, 0)
+        finally:
+            if dummy.poll() is None:
+                dummy.kill()
+                dummy.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

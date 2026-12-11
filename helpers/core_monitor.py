@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-CoreLens read-only Linux hardware & process telemetry worker.
+CoreLens Linux hardware & process telemetry worker.
 
 Reads /proc and /sys directly using Python 3 stdlib only.
 Zero network calls, zero elevated privileges, zero filesystem writes.
-Supports single-shot (--once) and low-overhead stdin-controlled streaming (--stream).
+Supports single-shot (--once), low-overhead stdin-controlled streaming (--stream),
+and strictly guarded user-owned process termination (SIGTERM / SIGKILL).
 """
 
 from __future__ import annotations
@@ -16,16 +17,19 @@ import platform
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 MAX_CORES = 128
 MAX_SENSORS = 10
 MAX_PROCESSES = 10
+MAX_KILL_TARGETS = 64
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,32}$")
 BLOCK_DEV_RE = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|mmcblk\d+|xvd[a-z]+)$")
+SESSION_SCOPE_RE = re.compile(r"/session-\d+\.scope(?:/|$)")
 
 # Browser / multi-process helper name normalization for cleaner app grouping
 APP_GROUP_PREFIXES = (
@@ -47,6 +51,15 @@ APP_GROUP_PREFIXES = (
     ("spotify", "Spotify"),
     ("discord", "Discord"),
     ("slack", "Slack"),
+    ("steam", "Steam"),
+    ("moonlight", "Moonlight"),
+    ("signal", "Signal"),
+    ("telegram", "Telegram"),
+    ("zoom", "Zoom"),
+    ("vlc", "VLC"),
+    ("mpv", "mpv"),
+    ("blender", "Blender"),
+    ("gimp", "GIMP"),
     ("node", "Node.js"),
     ("python", "Python"),
     ("cargo", "Cargo"),
@@ -54,6 +67,77 @@ APP_GROUP_PREFIXES = (
     ("clangd", "clangd"),
     ("ollama", "Ollama"),
 )
+
+# Critical OS, login session, compositor, shell, audio, input, and keyring daemons.
+# Never eligible for termination from CoreLens even when owned by the current user.
+PROTECTED_EXACT = frozenset({
+    # Init, session, login, PAM, IPC
+    "systemd", "(sd-pam)", "sd-pam", "init", "login", "agetty", "getty",
+    "dbus-daemon", "dbus-broker", "dbus-broker-launch", "dbus-broker-lau",
+    "uwsm", "waitpid", "sddm", "greetd", "gdm", "lightdm", "ly",
+    # Keyring, crypto, polkit, portals, accessibility, virtual fs
+    "gnome-keyring-daemon", "gnome-keyring-d", "gpg-agent", "ssh-agent",
+    "gcr-ssh-agent", "p11-kit-server", "dconf-service", "gvfsd",
+    "hyprpolkitagent", "polkitd", "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1", "at-spi-bus-launcher",
+    "at-spi2-registryd", "xdg-document-portal", "xdg-permission-store",
+    "kwalletd", "kwalletd5", "kwalletd6",
+    # Compositors, display servers, shells, lock/idle/wallpaper/bar
+    "hyprland", "start-hyprland", "sway", "niri", "river", "wayfire",
+    "kwin_wayland", "kwin_x11", "gnome-shell", "mutter", "xorg", "xwayland",
+    "quickshell", "omarchy-shell", "waybar", "mako", "swaync", "dunst",
+    "hypridle", "hyprlock", "swaylock", "swayidle", "hyprpaper", "swaybg",
+    "swww-daemon", "awww-daemon", "hyprsunset", "wlsunset", "walker",
+    "elephant", "wlogout",
+    # Audio, Bluetooth, network, input, clipboard, hardware daemons
+    "pipewire", "pipewire-pulse", "pipewire-media-session", "wireplumber",
+    "pulseaudio", "bt-agent", "obexd", "mpris-proxy", "fcitx5", "ibus-daemon",
+    "ydotoold", "wl-paste", "cliphist", "wl-clip-persist",
+    "networkmanager", "iwd", "wpa_supplicant", "bluetoothd", "upowerd",
+    "thermald", "power-profiles-daemon", "udevd", "systemd-udevd",
+    "systemd-journald", "systemd-logind", "systemd-resolved", "journalctl",
+    "zerotier-one", "tailscaled",
+})
+
+# Lowercase prefixes catching truncated 15-char /proc/<pid>/comm names and system families.
+PROTECTED_PREFIXES = (
+    "systemd-",
+    "dbus-",
+    "pipewire",
+    "wireplumber",
+    "xdg-desktop-por",
+    "xdg-document-po",
+    "xdg-permission-",
+    "gnome-keyring",
+    "polkit-",
+    "at-spi",
+    "gvfs",
+    "omarchy-",
+    "wayland-session",
+    "kworker/",
+    "ksoftirqd/",
+    "migration/",
+    "rcu_",
+    "kthreadd",
+)
+
+# Targeted systemd user cgroup units for essential session & Omarchy infrastructure.
+PROTECTED_CGROUP_UNITS = (
+    "/init.scope",
+    "/background.slice/",
+    "/dbus-broker.service",
+    "/dbus.service",
+    "/pipewire.service",
+    "/pipewire-pulse.service",
+    "/wireplumber.service",
+    "/gnome-keyring-daemon.service",
+    "/xdg-desktop-portal",
+    "/omarchy-",
+    "/bt-agent.service",
+    "/polkit",
+)
+
+SHELL_ROOT_NAMES = frozenset({"quickshell", "omarchy-shell"})
 
 
 def read_text(path: str, max_bytes: int = 16384) -> str:
@@ -559,6 +643,274 @@ def normalize_app_group(comm: str) -> str:
     return clean_label(comm, 32) or "process"
 
 
+def read_proc_uid(proc_dir: str) -> int | None:
+    status_raw = read_text(os.path.join(proc_dir, "status"), 4096)
+    for line in status_raw.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+    try:
+        return os.stat(proc_dir).st_uid
+    except OSError:
+        return None
+
+
+def read_proc_exe_name(proc_dir: str) -> str:
+    try:
+        target = os.readlink(os.path.join(proc_dir, "exe"))
+    except OSError:
+        return ""
+    if target.endswith(" (deleted)"):
+        target = target[:-10]
+    return os.path.basename(target).strip()
+
+
+def read_proc_cmd0_name(proc_dir: str) -> tuple[str, bool]:
+    try:
+        with open(os.path.join(proc_dir, "cmdline"), "rb") as f:
+            raw = f.read(512)
+    except OSError:
+        return "", False
+    if not raw:
+        return "", False
+    first = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    if not first:
+        return "", True
+    return os.path.basename(first).strip(), True
+
+
+def read_proc_meta(proc_root: str, pid: int) -> dict[str, Any] | None:
+    proc_dir = os.path.join(proc_root, str(pid))
+    stat_raw = read_text(os.path.join(proc_dir, "stat"), 1024)
+    if not stat_raw:
+        return None
+    lp = stat_raw.find("(")
+    rp = stat_raw.rfind(")")
+    if lp < 0 or rp <= lp:
+        return None
+    comm = clean_label(stat_raw[lp + 1 : rp], 36)
+    rest = stat_raw[rp + 2 :].split()
+    if len(rest) < 22:
+        return None
+    try:
+        ppid = int(rest[1])
+        utime = int(rest[11])
+        stime = int(rest[12])
+        start_time = int(rest[19])
+        rss_pages = int(rest[21])
+    except ValueError:
+        return None
+
+    uid = read_proc_uid(proc_dir)
+    exe_name = read_proc_exe_name(proc_dir)
+    cmd0_name, has_cmdline = read_proc_cmd0_name(proc_dir)
+    cgroup = read_text(os.path.join(proc_dir, "cgroup"), 1024).strip()
+
+    return {
+        "pid": pid,
+        "ppid": ppid,
+        "comm": comm,
+        "utime": utime,
+        "stime": stime,
+        "start_time": start_time,
+        "rss_pages": rss_pages,
+        "uid": uid,
+        "exe_name": exe_name,
+        "cmd0_name": cmd0_name,
+        "has_cmdline": has_cmdline,
+        "cgroup": cgroup,
+    }
+
+
+def _name_is_protected(name: str) -> bool:
+    low = name.lower().strip()
+    if not low:
+        return False
+    if low in PROTECTED_EXACT:
+        return True
+    for pfx in PROTECTED_PREFIXES:
+        if low.startswith(pfx):
+            return True
+    return False
+
+
+def compute_protected_tree(
+    ppid_map: dict[int, int],
+    name_map: dict[int, tuple[str, str]],
+    self_pid: int,
+) -> set[int]:
+    protected: set[int] = set()
+
+    # 1. Protect self and entire ancestor chain up to PID 1
+    cur = self_pid
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        protected.add(cur)
+        cur = ppid_map.get(cur, 0)
+
+    # 2. Protect Omarchy Shell / Quickshell and all of their plugin helper descendants
+    children: dict[int, list[int]] = {}
+    for pid, ppid in ppid_map.items():
+        children.setdefault(ppid, []).append(pid)
+
+    queue: list[int] = []
+    for pid, (comm, exe_name) in name_map.items():
+        if comm.lower() in SHELL_ROOT_NAMES or exe_name.lower() in SHELL_ROOT_NAMES:
+            if pid not in protected:
+                protected.add(pid)
+            queue.append(pid)
+
+    while queue:
+        parent = queue.pop()
+        for child in children.get(parent, ()):
+            if child not in protected:
+                protected.add(child)
+                queue.append(child)
+
+    return protected
+
+
+def classify_process_protection(
+    pid: int,
+    meta: dict[str, Any],
+    my_uid: int,
+    protected_tree: set[int],
+) -> tuple[bool, str]:
+    if pid <= 1:
+        return True, "system"
+    if meta.get("uid") != my_uid:
+        return True, "other_user"
+    if pid == 2 or (meta.get("ppid") == 2 and not meta.get("has_cmdline", True)):
+        return True, "kernel"
+    if pid in protected_tree:
+        return True, "shell"
+
+    for cand in (meta.get("comm", ""), meta.get("exe_name", ""), meta.get("cmd0_name", "")):
+        if _name_is_protected(cand):
+            return True, "critical"
+
+    cg = str(meta.get("cgroup", "")).lower()
+    if cg:
+        if SESSION_SCOPE_RE.search(cg):
+            return True, "session"
+        for unit in PROTECTED_CGROUP_UNITS:
+            if unit in cg:
+                return True, "session"
+
+    return False, ""
+
+
+def scan_live_tree(proc_root: str) -> tuple[dict[int, int], dict[int, tuple[str, str]]]:
+    ppid_map: dict[int, int] = {}
+    name_map: dict[int, tuple[str, str]] = {}
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return ppid_map, name_map
+    for ent in entries:
+        if not ent.name.isdigit():
+            continue
+        pid = int(ent.name)
+        stat_raw = read_text(os.path.join(ent.path, "stat"), 512)
+        if not stat_raw:
+            continue
+        lp = stat_raw.find("(")
+        rp = stat_raw.rfind(")")
+        if lp < 0 or rp <= lp:
+            continue
+        comm = clean_label(stat_raw[lp + 1 : rp], 36)
+        rest = stat_raw[rp + 2 :].split()
+        if len(rest) < 2:
+            continue
+        try:
+            ppid_map[pid] = int(rest[1])
+        except ValueError:
+            continue
+        exe_name = read_proc_exe_name(ent.path)
+        name_map[pid] = (comm, exe_name)
+    return ppid_map, name_map
+
+
+def terminate_targets(
+    raw_targets: list[Any],
+    name: str = "",
+    force: bool = False,
+    proc_root: str = "/proc",
+    my_uid: int | None = None,
+    self_pid: int | None = None,
+    signal_fn: Callable[[int, int], Any] = os.kill,
+) -> dict[str, Any]:
+    uid = os.getuid() if my_uid is None else my_uid
+    spid = os.getpid() if self_pid is None else self_pid
+    ppid_map, name_map = scan_live_tree(proc_root)
+    protected_tree = compute_protected_tree(ppid_map, name_map, spid)
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    signaled = 0
+    already_exited = 0
+    blocked = 0
+    mismatch = 0
+    seen_pids: set[int] = set()
+
+    parsed: list[tuple[int, int]] = []
+    if isinstance(raw_targets, list):
+        for entry in raw_targets[:MAX_KILL_TARGETS]:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                pid = int(entry.get("pid", 0))
+                start_time = int(entry.get("startTime", -1))
+            except (TypeError, ValueError):
+                continue
+            if pid <= 1 or start_time < 0 or pid in seen_pids:
+                if pid <= 1:
+                    blocked += 1
+                continue
+            seen_pids.add(pid)
+            parsed.append((pid, start_time))
+
+    # Signal parent/lowest PIDs first so multi-process apps shut down cleanly
+    parsed.sort(key=lambda pair: pair[0])
+
+    for pid, expected_start in parsed:
+        meta = read_proc_meta(proc_root, pid)
+        if meta is None:
+            already_exited += 1
+            continue
+        if meta["start_time"] != expected_start:
+            mismatch += 1
+            continue
+        is_protected, _reason = classify_process_protection(pid, meta, uid, protected_tree)
+        if is_protected:
+            blocked += 1
+            continue
+        try:
+            signal_fn(pid, sig)
+            signaled += 1
+        except ProcessLookupError:
+            already_exited += 1
+        except PermissionError:
+            blocked += 1
+        except OSError:
+            blocked += 1
+
+    return {
+        "ok": signaled > 0 or (already_exited > 0 and blocked == 0 and mismatch == 0),
+        "type": "terminateResult",
+        "name": clean_label(name or "process", 48),
+        "force": bool(force),
+        "signaled": signaled,
+        "alreadyExited": already_exited,
+        "blocked": blocked,
+        "mismatch": mismatch,
+    }
+
+
 def collect_processes(
     proc_root: str,
     prev_ticks: dict[int, int],
@@ -567,8 +919,11 @@ def collect_processes(
     page_size: int,
 ) -> tuple[dict[str, Any], dict[int, int]]:
     curr_ticks: dict[int, int] = {}
-    items: list[dict[str, Any]] = []
+    raw_metas: list[dict[str, Any]] = []
+    ppid_map: dict[int, int] = {}
+    name_map: dict[int, tuple[str, str]] = {}
     self_pid = os.getpid()
+    my_uid = os.getuid()
 
     try:
         entries = list(os.scandir(proc_root))
@@ -581,27 +936,21 @@ def collect_processes(
             continue
         pid = int(ent.name)
         total_count += 1
+        meta = read_proc_meta(proc_root, pid)
+        if meta is None:
+            continue
+        ppid_map[pid] = meta["ppid"]
+        name_map[pid] = (meta["comm"], meta["exe_name"])
         if pid == self_pid:
             continue
-        stat_raw = read_text(os.path.join(ent.path, "stat"), 1024)
-        if not stat_raw:
-            continue
-        lp = stat_raw.find("(")
-        rp = stat_raw.rfind(")")
-        if lp < 0 or rp <= lp:
-            continue
-        comm = clean_label(stat_raw[lp + 1 : rp], 36)
-        rest = stat_raw[rp + 2 :].split()
-        if len(rest) < 22:
-            continue
-        try:
-            utime = int(rest[11])
-            stime = int(rest[12])
-            rss_pages = int(rest[21])
-        except ValueError:
-            continue
+        raw_metas.append(meta)
 
-        ticks = utime + stime
+    protected_tree = compute_protected_tree(ppid_map, name_map, self_pid)
+
+    items: list[dict[str, Any]] = []
+    for meta in raw_metas:
+        pid = meta["pid"]
+        ticks = meta["utime"] + meta["stime"]
         curr_ticks[pid] = ticks
         cpu_pct = 0.0
         if pid in prev_ticks and delta_total_ticks > 0:
@@ -609,16 +958,24 @@ def collect_processes(
             if dt > 0:
                 # Normalize to 0-100% total system capacity (matching Overview CPU %)
                 cpu_pct = round(min(100.0, dt * 100.0 / delta_total_ticks), 1)
-        mem_bytes = max(0, rss_pages * page_size)
+        mem_bytes = max(0, meta["rss_pages"] * page_size)
         if cpu_pct <= 0.0 and mem_bytes < 1024 * 1024:
             continue
+
+        is_protected, reason = classify_process_protection(pid, meta, my_uid, protected_tree)
+        comm = meta["comm"] or f"pid-{pid}"
+        start_time = meta["start_time"]
         items.append({
             "pid": pid,
-            "name": comm or f"pid-{pid}",
+            "startTime": start_time,
+            "name": comm,
             "group": normalize_app_group(comm),
             "cpuPercent": cpu_pct,
             "memBytes": mem_bytes,
             "count": 1,
+            "killable": not is_protected,
+            "protectedReason": reason,
+            "targets": [] if is_protected else [{"pid": pid, "startTime": start_time}],
         })
 
     by_cpu = sorted(items, key=lambda x: (-x["cpuPercent"], -x["memBytes"]))[:MAX_PROCESSES]
@@ -631,15 +988,30 @@ def collect_processes(
         if g is None:
             grouped[gname] = {
                 "pid": it["pid"],
+                "startTime": it["startTime"],
                 "name": gname,
                 "cpuPercent": it["cpuPercent"],
                 "memBytes": it["memBytes"],
                 "count": 1,
+                "killable": it["killable"],
+                "protectedReason": it["protectedReason"],
+                "targets": list(it["targets"]),
             }
         else:
             g["cpuPercent"] = round(min(100.0, g["cpuPercent"] + it["cpuPercent"]), 1)
             g["memBytes"] += it["memBytes"]
             g["count"] += 1
+            if it["killable"] and len(g["targets"]) < MAX_KILL_TARGETS:
+                g["targets"].extend(it["targets"])
+                g["killable"] = True
+                g["protectedReason"] = ""
+
+    for g in grouped.values():
+        g["targets"].sort(key=lambda t: t["pid"])
+        if not g["targets"]:
+            g["killable"] = False
+            if not g["protectedReason"]:
+                g["protectedReason"] = "critical"
 
     grouped_list = list(grouped.values())
     grouped_cpu = sorted(grouped_list, key=lambda x: (-x["cpuPercent"], -x["memBytes"]))[:MAX_PROCESSES]
@@ -869,6 +1241,16 @@ def run_stream() -> int:
                             ni = msg["netIface"].strip()
                             net_iface = ni if IFACE_RE.match(ni) else ""
                     elif cmd == "refresh":
+                        force_now = True
+                    elif cmd == "terminate":
+                        res = terminate_targets(
+                            msg.get("targets", []),
+                            name=str(msg.get("name", "")),
+                            force=bool(msg.get("force", False)),
+                        )
+                        emit(res)
+                        if res.get("signaled", 0) > 0:
+                            time.sleep(0.18)
                         force_now = True
 
         if force_now or time.monotonic() >= next_tick:

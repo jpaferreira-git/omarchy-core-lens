@@ -24,16 +24,19 @@ Item {
   property int warnPercent: 75
   property int critPercent: 90
   property string toastText: ""
+  property bool toastIsError: false
 
   // Process tab local view state
   property string procSort: "cpu"     // "cpu" | "mem"
   property bool groupProcesses: true
+  property var pendingKill: null
 
   signal tabSelected(string tab)
   signal closeRequested()
   signal refreshRequested()
   signal openBtopRequested()
   signal copyPidRequested(int pid)
+  signal terminateProcessRequested(string name, var targets, bool force)
   signal barStyleSelected(string style)
   signal metricToggled(string metricId)
   signal metricMoved(string metricId, int delta)
@@ -124,8 +127,46 @@ Item {
     return arr[local]
   }
 
+  function armTerminate(proc) {
+    if (!proc || !proc.killable) return
+    var targets = Model.sanitizeKillTargets(proc.targets)
+    if (targets.length === 0) return
+    pendingKill = {
+      name: String(proc.name || "process"),
+      pid: Math.max(0, Math.floor(Number(proc.pid) || 0)),
+      count: targets.length,
+      memBytes: Math.max(0, Number(proc.memBytes) || 0),
+      isGroup: Boolean(groupProcesses && targets.length > 1),
+      targets: targets
+    }
+    killConfirmTimer.restart()
+  }
+
+  function cancelTerminate() {
+    killConfirmTimer.stop()
+    pendingKill = null
+  }
+
+  function confirmTerminate(force) {
+    var req = pendingKill
+    cancelTerminate()
+    if (!req || !req.targets || req.targets.length === 0) return
+    terminateProcessRequested(req.name, req.targets, Boolean(force))
+  }
+
+  Timer {
+    id: killConfirmTimer
+    interval: 12000
+    onTriggered: popup.pendingKill = null
+  }
+
   onOpenChanged: {
     if (open) keySink.forceActiveFocus()
+    else cancelTerminate()
+  }
+
+  onActiveTabChanged: {
+    if (activeTab !== "processes") cancelTerminate()
   }
 
   Item {
@@ -136,7 +177,11 @@ Item {
 
     Keys.onPressed: function(event) {
       if (event.key === Qt.Key_Escape) {
-        popup.closeRequested()
+        if (popup.pendingKill !== null) {
+          popup.cancelTerminate()
+        } else {
+          popup.closeRequested()
+        }
         event.accepted = true
       } else if (event.key === Qt.Key_1) {
         popup.tabSelected("overview")
@@ -1053,6 +1098,128 @@ Item {
           }
         }
 
+        // Pinned inline confirmation banner (stays fixed even while the live table re-sorts)
+        Rectangle {
+          id: killConfirmBanner
+          visible: popup.pendingKill !== null
+          width: parent.width
+          implicitHeight: visible ? killConfirmLayout.implicitHeight + Style.space(12) : 0
+          radius: popup._cardRadius()
+          color: Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.13)
+          border.width: Style.spacing.hairline
+          border.color: Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.55)
+
+          RowLayout {
+            id: killConfirmLayout
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(8)
+
+            PlainText {
+              text: "󰀦"
+              color: popup.critCol
+              font.family: Style.font.family
+              font.pixelSize: Style.font.icon
+              Layout.alignment: Qt.AlignVCenter
+            }
+
+            Column {
+              Layout.fillWidth: true
+              spacing: Style.space(1)
+
+              PlainText {
+                width: parent.width
+                elide: Text.ElideRight
+                text: {
+                  var pk = popup.pendingKill
+                  if (!pk) return ""
+                  return pk.isGroup
+                    ? strings.t("proc.confirmTitleGroup").arg(pk.name).arg(pk.count)
+                    : strings.t("proc.confirmTitleSingle").arg(pk.name).arg(pk.pid)
+                }
+                color: popup.fg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+
+              PlainText {
+                width: parent.width
+                elide: Text.ElideRight
+                text: popup.pendingKill
+                  ? strings.t("proc.confirmBody").arg(Model.formatBytes(popup.pendingKill.memBytes, 1))
+                  : ""
+                color: popup.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Button {
+              text: strings.t("proc.cancel")
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(3)
+              foreground: popup.muted
+              onClicked: popup.cancelTerminate()
+            }
+
+            Button {
+              text: strings.t("proc.confirmForce")
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(3)
+              bordered: true
+              foreground: popup.critCol
+              accent: popup.critCol
+              tooltipText: Model.neutralizeMarkup(strings.t("proc.confirmForceTooltip"), 80)
+              onClicked: popup.confirmTerminate(true)
+            }
+
+            Rectangle {
+              id: confirmEndBtn
+              radius: Math.max(2, popup._cardRadius() - 2)
+              color: confirmEndHover.hovered
+                ? Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.92)
+                : Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.78)
+              implicitWidth: confirmEndRow.implicitWidth + Style.space(14)
+              implicitHeight: Style.space(24)
+
+              HoverHandler { id: confirmEndHover }
+
+              Row {
+                id: confirmEndRow
+                anchors.centerIn: parent
+                spacing: Style.space(4)
+                PlainText {
+                  text: "󰓛"
+                  color: Commons.Color.background
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                PlainText {
+                  text: strings.t("proc.confirmEnd")
+                  color: Commons.Color.background
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: popup.confirmTerminate(false)
+              }
+            }
+          }
+        }
+
         // Process table card
         Rectangle {
           width: parent.width
@@ -1101,7 +1268,7 @@ Item {
                 font.bold: true
                 Layout.preferredWidth: Style.space(64)
                 horizontalAlignment: Text.AlignRight
-                Layout.rightMargin: Style.space(26)
+                Layout.rightMargin: Style.space(52)
               }
             }
 
@@ -1125,12 +1292,17 @@ Item {
                 readonly property real share: popup.procSort === "mem"
                   ? (popup.snapshot && popup.snapshot.ram.totalBytes > 0 ? Math.min(1, modelData.memBytes / popup.snapshot.ram.totalBytes) : 0)
                   : Math.min(1, modelData.cpuPercent / 100)
-                readonly property bool isHot: pHover.hovered || pidCopyBtn.hot
+                readonly property bool isArmed: popup.pendingKill !== null
+                  && popup.pendingKill.name === modelData.name
+                  && (popup.groupProcesses || popup.pendingKill.pid === modelData.pid)
+                readonly property bool isHot: pHover.hovered || pidCopyBtn.hot || endProcBtn.hot || protectedBadge.hot || isArmed
 
                 width: procCol.width
                 height: Style.space(28)
                 radius: Math.max(1, popup._cardRadius() - 2)
-                color: isHot ? Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.07) : "transparent"
+                color: isArmed
+                  ? Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.14)
+                  : (isHot ? Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.07) : "transparent")
 
                 HoverHandler {
                   id: pHover
@@ -1221,6 +1393,39 @@ Item {
                       verticalPadding: Style.space(2)
                       foreground: popup.muted
                       onClicked: popup.copyPidRequested(pRow.modelData.pid)
+                    }
+                  }
+
+                  Item {
+                    Layout.preferredWidth: Style.space(22)
+                    Layout.preferredHeight: Style.space(22)
+
+                    Button {
+                      id: endProcBtn
+                      visible: pRow.isHot && Boolean(pRow.modelData.killable)
+                      anchors.centerIn: parent
+                      iconText: "󰅖"
+                      iconSize: Style.font.caption
+                      tooltipText: Model.neutralizeMarkup(popup.groupProcesses && pRow.modelData.count > 1 ? strings.t("proc.endGroupTooltip").arg(pRow.modelData.name).arg(pRow.modelData.targets ? pRow.modelData.targets.length : pRow.modelData.count) : strings.t("proc.endSingleTooltip").arg(pRow.modelData.name).arg(pRow.modelData.pid), 80)
+                      horizontalPadding: Style.space(4)
+                      verticalPadding: Style.space(2)
+                      foreground: pRow.isArmed ? popup.critCol : (endProcBtn.hot ? popup.critCol : popup.muted)
+                      accent: popup.critCol
+                      onClicked: popup.armTerminate(pRow.modelData)
+                    }
+
+                    // Calm shield indicator for protected OS / session / compositor processes
+                    Button {
+                      id: protectedBadge
+                      visible: pRow.isHot && !Boolean(pRow.modelData.killable)
+                      anchors.centerIn: parent
+                      opacity: 0.55
+                      iconText: "󰒃"
+                      iconSize: Style.font.caption
+                      tooltipText: Model.neutralizeMarkup(strings.t("proc.protectedTooltip"), 64)
+                      horizontalPadding: Style.space(4)
+                      verticalPadding: Style.space(2)
+                      foreground: popup.muted
                     }
                   }
                 }
@@ -1697,13 +1902,17 @@ Item {
         width: parent.width
         implicitHeight: visible ? Style.space(26) : 0
         radius: Math.max(1, popup._cardRadius() - 1)
-        color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.16)
+        color: popup.toastIsError
+          ? Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.16)
+          : Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.16)
         border.width: Style.spacing.hairline
-        border.color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.45)
+        border.color: popup.toastIsError
+          ? Qt.rgba(popup.critCol.r, popup.critCol.g, popup.critCol.b, 0.50)
+          : Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.45)
 
         PlainText {
           anchors.centerIn: parent
-          text: "󰄬  " + popup.toastText
+          text: (popup.toastIsError ? "󰀦  " : "󰄬  ") + popup.toastText
           color: popup.fg
           font.family: Style.font.family
           font.pixelSize: Style.font.caption

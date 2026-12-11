@@ -61,6 +61,7 @@ BarWidget {
   property var snapshot: null
   property var history: Model.emptyHistory()
   property string toastText: ""
+  property bool toastIsError: false
 
   readonly property var _demoBundle: demoMode ? Model.buildDemoState() : null
   readonly property var activeSnapshot: (demoMode && _demoBundle) ? _demoBundle.snap : snapshot
@@ -91,8 +92,9 @@ BarWidget {
     popupOpen = false
   }
 
-  function _showToast(msg) {
+  function _showToast(msg, isErr) {
     toastText = Model.truncateText(msg, 120)
+    toastIsError = Boolean(isErr)
     toastTimer.restart()
   }
 
@@ -149,6 +151,51 @@ BarWidget {
     copyProc.running = true
   }
 
+  function terminateProcess(name, targets, force) {
+    var cleanTargets = Model.sanitizeKillTargets(targets)
+    var cleanName = Model.truncateText(name || "process", 48)
+    if (cleanTargets.length === 0) return
+    if (demoMode) {
+      if (force) {
+        _showToast(cleanTargets.length > 1
+          ? strings.t("toast.processForcedMany").arg(cleanName).arg(cleanTargets.length)
+          : strings.t("toast.processForced").arg(cleanName), false)
+      } else {
+        _showToast(cleanTargets.length > 1
+          ? strings.t("toast.processEndedMany").arg(cleanName).arg(cleanTargets.length)
+          : strings.t("toast.processEnded").arg(cleanName), false)
+      }
+      return
+    }
+    if (!monitorProc.running) return
+    monitorProc.write(JSON.stringify({
+      cmd: "terminate",
+      name: cleanName,
+      targets: cleanTargets,
+      force: Boolean(force)
+    }) + "\n")
+  }
+
+  function _handleTerminateResult(res) {
+    if (!res) return
+    var nm = res.name || "process"
+    if (res.signaled > 0) {
+      if (res.force) {
+        _showToast(res.signaled > 1
+          ? strings.t("toast.processForcedMany").arg(nm).arg(res.signaled)
+          : strings.t("toast.processForced").arg(nm), false)
+      } else {
+        _showToast(res.signaled > 1
+          ? strings.t("toast.processEndedMany").arg(nm).arg(res.signaled)
+          : strings.t("toast.processEnded").arg(nm), false)
+      }
+    } else if (res.blocked > 0) {
+      _showToast(strings.t("toast.processProtected").arg(nm), true)
+    } else {
+      _showToast(strings.t("toast.processExited").arg(nm), false)
+    }
+  }
+
   onUnderFullscreenChanged: {
     if (underFullscreen && popupOpen) close()
   }
@@ -185,8 +232,11 @@ BarWidget {
 
   Timer {
     id: toastTimer
-    interval: 3200
-    onTriggered: root.toastText = ""
+    interval: 3400
+    onTriggered: {
+      root.toastText = ""
+      root.toastIsError = false
+    }
   }
 
   Timer {
@@ -205,6 +255,11 @@ BarWidget {
     onStarted: root._pushWorkerConfig()
     stdout: SplitParser {
       onRead: function(line) {
+        var termRes = Model.parseTerminateResult(line)
+        if (termRes) {
+          root._handleTerminateResult(termRes)
+          return
+        }
         var parsed = Model.parseTelemetryLine(line)
         if (!parsed) return
         root.snapshot = parsed
@@ -310,6 +365,7 @@ BarWidget {
       warnPercent: root.activeWarnPercent
       critPercent: root.activeCritPercent
       toastText: root.toastText
+      toastIsError: root.toastIsError
 
       onTabSelected: function(tab) { root.activeTab = tab }
       onCloseRequested: root.close()
@@ -319,6 +375,7 @@ BarWidget {
         root.launchBtop()
       }
       onCopyPidRequested: function(pid) { root.copyPid(pid) }
+      onTerminateProcessRequested: function(name, targets, force) { root.terminateProcess(name, targets, force) }
       onBarStyleSelected: function(style) { root._persistSetting("barStyle", Model.sanitizeBarStyle(style)) }
       onMetricToggled: function(metricId) {
         var next = Model.toggleBarMetric(root.activeBarMetrics, metricId)
